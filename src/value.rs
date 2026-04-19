@@ -6,6 +6,15 @@ pub enum KdlValue {
     /// A [KDL String](https://github.com/kdl-org/kdl/blob/main/SPEC.md#string).
     String(String),
 
+    /// A non-standard backtick-delimited string, intended for embedded expression dialects.
+    #[cfg(feature = "expression-strings")]
+    ExpressionString {
+        /// The unescaped expression payload.
+        value: String,
+        /// Whether this value prefers triple-backtick formatting.
+        multiline: bool,
+    },
+
     /// A non-float [KDL
     /// Number](https://github.com/kdl-org/kdl/blob/main/SPEC.md#number)
     Integer(i128),
@@ -37,6 +46,17 @@ impl PartialEq for KdlValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::String(l0), Self::String(r0)) => l0 == r0,
+            #[cfg(feature = "expression-strings")]
+            (
+                Self::ExpressionString {
+                    value: l0,
+                    multiline: l1,
+                },
+                Self::ExpressionString {
+                    value: r0,
+                    multiline: r1,
+                },
+            ) => l0 == r0 && l1 == r1,
             (Self::Integer(l0), Self::Integer(r0)) => l0 == r0,
             (Self::Float(l0), Self::Float(r0)) => normalize_float(l0) == normalize_float(r0),
             (Self::Bool(l0), Self::Bool(r0)) => l0 == r0,
@@ -51,6 +71,11 @@ impl std::hash::Hash for KdlValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Self::String(val) => val.hash(state),
+            #[cfg(feature = "expression-strings")]
+            Self::ExpressionString { value, multiline } => {
+                value.hash(state);
+                multiline.hash(state);
+            }
             Self::Integer(val) => val.hash(state),
             Self::Float(val) => {
                 let val = normalize_float(val);
@@ -67,7 +92,18 @@ impl std::hash::Hash for KdlValue {
 impl KdlValue {
     /// Returns `true` if the value is a [`KdlValue::String`].
     pub fn is_string(&self) -> bool {
-        matches!(self, Self::String(..))
+        match self {
+            Self::String(..) => true,
+            #[cfg(feature = "expression-strings")]
+            Self::ExpressionString { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the value is a [`KdlValue::ExpressionString`].
+    #[cfg(feature = "expression-strings")]
+    pub fn is_expression_string(&self) -> bool {
+        matches!(self, Self::ExpressionString { .. })
     }
 
     /// Returns `true` if the value is a [`KdlValue::Integer`].
@@ -96,7 +132,28 @@ impl KdlValue {
         use KdlValue::*;
         match self {
             String(s) => Some(s),
+            #[cfg(feature = "expression-strings")]
+            ExpressionString { value, .. } => Some(value),
             _ => None,
+        }
+    }
+
+    /// Returns `Some(&str)` if the `KdlValue` is a [`KdlValue::ExpressionString`],
+    /// otherwise returns `None`.
+    #[cfg(feature = "expression-strings")]
+    pub fn as_expression_string(&self) -> Option<&str> {
+        match self {
+            Self::ExpressionString { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if the `KdlValue::ExpressionString` prefers multiline backtick formatting.
+    #[cfg(feature = "expression-strings")]
+    pub fn is_multiline_expression_string(&self) -> bool {
+        match self {
+            Self::ExpressionString { multiline, .. } => *multiline,
+            _ => false,
         }
     }
 
@@ -133,6 +190,8 @@ impl Display for KdlValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::String(_) => self.write_string(f),
+            #[cfg(feature = "expression-strings")]
+            Self::ExpressionString { .. } => self.write_expression_string(f),
             Self::Integer(value) => write!(f, "{value:?}"),
             Self::Float(value) => write!(
                 f,
@@ -183,21 +242,68 @@ impl KdlValue {
             write!(f, "{string}")?;
         } else {
             write!(f, "\"")?;
-            for char in string.chars() {
-                match char {
-                    '\\' | '"' => write!(f, "\\{char}")?,
-                    '\n' => write!(f, "\\n")?,
-                    '\r' => write!(f, "\\r")?,
-                    '\t' => write!(f, "\\t")?,
-                    '\u{08}' => write!(f, "\\b")?,
-                    '\u{0C}' => write!(f, "\\f")?,
-                    _ => write!(f, "{char}")?,
-                }
-            }
+            write_escaped_string(f, string, '"')?;
             write!(f, "\"")?;
         }
         Ok(())
     }
+
+    #[cfg(feature = "expression-strings")]
+    fn write_expression_string(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let string = self.as_expression_string().unwrap();
+        if self.is_multiline_expression_string() || string.contains(['\n', '\r']) {
+            write!(f, "```\n")?;
+            write_escaped_string(f, string, '`')?;
+            if !string.ends_with(['\n', '\r']) {
+                writeln!(f)?;
+            }
+            write!(f, "```")?;
+        } else {
+            write!(f, "`")?;
+            write_escaped_string(f, string, '`')?;
+            write!(f, "`")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "expression-strings")]
+impl KdlValue {
+    /// Creates a single-line backtick-delimited expression string value.
+    pub fn expression_string(value: impl Into<String>) -> Self {
+        Self::ExpressionString {
+            value: value.into(),
+            multiline: false,
+        }
+    }
+
+    /// Creates a triple-backtick multiline expression string value.
+    pub fn multiline_expression_string(value: impl Into<String>) -> Self {
+        Self::ExpressionString {
+            value: value.into(),
+            multiline: true,
+        }
+    }
+}
+
+fn write_escaped_string(
+    f: &mut std::fmt::Formatter<'_>,
+    string: &str,
+    quote: char,
+) -> std::fmt::Result {
+    for char in string.chars() {
+        match char {
+            '\\' => write!(f, "\\\\")?,
+            '\n' => write!(f, "\\n")?,
+            '\r' => write!(f, "\\r")?,
+            '\t' => write!(f, "\\t")?,
+            '\u{08}' => write!(f, "\\b")?,
+            '\u{0C}' => write!(f, "\\f")?,
+            c if c == quote => write!(f, "\\{c}")?,
+            _ => write!(f, "{char}")?,
+        }
+    }
+    Ok(())
 }
 
 impl From<i128> for KdlValue {
@@ -267,6 +373,18 @@ mod test {
     fn formatting() {
         let string = KdlValue::String("foo\n".into());
         assert_eq!(format!("{string}"), r#""foo\n""#);
+
+        #[cfg(feature = "expression-strings")]
+        {
+            let expr = KdlValue::expression_string("request.auth != nil");
+            assert_eq!(format!("{expr}"), "`request.auth != nil`");
+
+            let multiline_expr = KdlValue::multiline_expression_string("foo &&\nbar");
+            assert_eq!(format!("{multiline_expr}"), "```\nfoo &&\\nbar\n```");
+
+            let single_line_multiline_expr = KdlValue::multiline_expression_string("foo");
+            assert_eq!(format!("{single_line_multiline_expr}"), "```\nfoo\n```");
+        }
 
         let integer = KdlValue::Integer(1234567890);
         assert_eq!(format!("{integer}"), "1234567890");

@@ -51,6 +51,9 @@ fn spec_compliance() -> miette::Result<()> {
     let mut count = 0usize;
     for test_name in fs::read_dir(input).into_diagnostic()? {
         let test_path = test_name.into_diagnostic()?.path();
+        if should_skip_test(&test_path) {
+            continue;
+        }
         let src = normalize_line_endings(fs::read_to_string(&test_path).into_diagnostic()?);
         let res = src.parse();
         if let Err(e) = validate_res(res, &test_path, &src) {
@@ -70,6 +73,22 @@ fn spec_compliance() -> miette::Result<()> {
             diagnostics: failures,
         }
         .into())
+    }
+}
+
+fn should_skip_test(path: &Path) -> bool {
+    #[cfg(feature = "expression-strings")]
+    {
+        return matches!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("unusual_bare_id_chars_in_quoted_id.kdl" | "unusual_chars_in_bare_id.kdl")
+        );
+    }
+
+    #[cfg(not(feature = "expression-strings"))]
+    {
+        let _ = path;
+        false
     }
 }
 

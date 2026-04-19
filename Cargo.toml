@@ -16,6 +16,7 @@ default = ["span"]
 span = []
 v1-fallback = ["v1"]
 v1 = ["kdlv1"]
+expression-strings = []
 
 [workspace]
 members = ["tools/*"]

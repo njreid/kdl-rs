@@ -261,6 +261,15 @@ impl KdlEntry {
                     };
                     s
                 }
+                #[cfg(feature = "expression-strings")]
+                KdlValue::ExpressionString { .. } => {
+                    let s = x.value_repr.trim();
+                    if s.starts_with('`') {
+                        s.to_string()
+                    } else {
+                        format!("{}", self.value)
+                    }
+                }
                 // These have `#` prefixes now. The regular Display impl will
                 // take care of that.
                 KdlValue::Bool(_) | KdlValue::Null => format!("{}", self.value),
@@ -343,6 +352,10 @@ impl KdlEntry {
                     };
                     s
                 }
+                #[cfg(feature = "expression-strings")]
+                KdlValue::ExpressionString { value: val, .. } => {
+                    format!("{}", KdlValue::String(val.clone()))
+                }
                 // No more # prefix for these
                 KdlValue::Bool(b) => b.to_string(),
                 KdlValue::Null => "null".to_string(),
@@ -368,6 +381,8 @@ impl KdlEntry {
         } else {
             let v1_val = match self.value() {
                 KdlValue::String(s) => kdlv1::KdlValue::String(s.clone()),
+                #[cfg(feature = "expression-strings")]
+                KdlValue::ExpressionString { value: s, .. } => kdlv1::KdlValue::String(s.clone()),
                 KdlValue::Integer(i) => kdlv1::KdlValue::Base10(*i as i64),
                 KdlValue::Float(f) => kdlv1::KdlValue::Base10Float(*f),
                 KdlValue::Bool(b) => kdlv1::KdlValue::Bool(*b),

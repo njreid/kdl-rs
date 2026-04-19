@@ -912,6 +912,11 @@ pub(crate) fn string(input: &mut Input<'_>) -> PResult<Option<KdlValue>> {
                 (raw_string, value_terminator_check).context(cx().lbl("raw string")),
                 alt((raw_string_badval, badval)).void(),
             ),
+            #[cfg(feature = "expression-strings")]
+            resume_after_cut(
+                (expression_string, value_terminator_check).context(cx().lbl("expression string")),
+                alt((expression_string_badval, badval)).void(),
+            ),
             resume_after_cut(
                 (quoted_string, value_terminator_check).context(cx().lbl("quoted string")),
                 alt((quoted_string_badval, badval)).void(),
@@ -1004,6 +1009,16 @@ static DISALLOWED_IDENT_CHARS: [char; 11] =
 
 pub(crate) fn is_disallowed_ident_char(c: char) -> bool {
     DISALLOWED_IDENT_CHARS.iter().any(|ic| ic == &c)
+        || {
+            #[cfg(feature = "expression-strings")]
+            {
+                c == '`'
+            }
+            #[cfg(not(feature = "expression-strings"))]
+            {
+                false
+            }
+        }
         || NEWLINES.iter().copied().collect::<String>().contains(c)
         || UNICODE_SPACES.iter().any(|us| us == &c)
         || is_disallowed_unicode(c)
@@ -1018,6 +1033,8 @@ fn identifier_char(input: &mut Input<'_>) -> PResult<char> {
             newline,
             disallowed_unicode,
             equals_sign,
+            #[cfg(feature = "expression-strings")]
+            "`".void(),
         ))),
         none_of(DISALLOWED_IDENT_CHARS),
     )
@@ -1169,6 +1186,143 @@ fn quoted_string(input: &mut Input<'_>) -> PResult<KdlValue> {
     Ok(KdlValue::String(body))
 }
 
+#[cfg(feature = "expression-strings")]
+fn expression_string(input: &mut Input<'_>) -> PResult<KdlValue> {
+    let quotes = alt((
+        (
+            "```",
+            cut_err(newline).context(cx().lbl("multi-line expression string newline").msg(
+                "Multi-line expression string opening backticks must be immediately followed by a newline",
+            )),
+        )
+            .take(),
+        "`",
+    ))
+    .parse_next(input)?;
+    let is_multiline = quotes.len() > 1;
+    let ml_prefix: Option<String> = if is_multiline {
+        Some(
+            cut_err(peek(preceded(
+                repeat_till(
+                    0..,
+                    (
+                        repeat(
+                            0..,
+                            (
+                                not(newline),
+                                alt((
+                                    ws_escape.void(),
+                                    trace(
+                                        "valid expression string body char(s)",
+                                        alt((
+                                            ('`', not("``")).void(),
+                                            ('`', not("`")).void(),
+                                            expression_string_char.void(),
+                                        )),
+                                    )
+                                    .void(),
+                                )),
+                            ),
+                        )
+                        .map(|()| ()),
+                        newline,
+                    ),
+                    peek(terminated(
+                        repeat(0.., alt((ws_escape, unicode_space))).map(|()| ()),
+                        "```",
+                    )),
+                )
+                .map(|((), ())| ()),
+                terminated(
+                    repeat(0.., alt((ws_escape.map(|_| ""), unicode_space.take())))
+                        .map(|s: String| s),
+                    "```",
+                ),
+            )))
+            .context(cx().lbl("multi-line expression string"))
+            .parse_next(input)?,
+        )
+    } else {
+        None
+    };
+    let body = if let Some(prefix) = ml_prefix {
+        let parser = repeat_till(
+            0..,
+            (
+                cut_err(alt(((&prefix[..]).void(), peek(empty_line).void())))
+                    .context(cx().msg("matching multiline expression string prefix").lbl("bad prefix").hlp("Multi-line expression string bodies must be prefixed by the exact same whitespace as the leading whitespace before the closing '```'")),
+                alt((
+                    empty_line.map(|s| s.to_string()),
+                    repeat_till(
+                        0..,
+                        (
+                            not(newline),
+                            alt((
+                                ws_escape.map(|_| None),
+                                alt((
+                                    ('`', not("``")).map(|(c, ())| Some(c)),
+                                    ('`', not("`")).map(|(c, ())| Some(c)),
+                                    expression_string_char.map(Some),
+                                )),
+                            )),
+                        )
+                            .map(|(_, c)| c),
+                        newline,
+                    )
+                    .map(|(cs, _): (Vec<Option<char>>, _)| {
+                        cs.into_iter().flatten().chain(vec!['\n']).collect::<String>()
+                    }),
+                )),
+            )
+                .map(|(_, s)| s),
+            (
+                &prefix[..],
+                repeat(0.., ws_escape.void()).map(|()| ()),
+                peek("```"),
+            ),
+        )
+        .map(|(s, _): (Vec<String>, (_, _, _))| {
+            let mut s = s.join("");
+            s.truncate(s.len().saturating_sub(1));
+            s
+        })
+        .context(cx().lbl("multi-line expression string"));
+        cut_err(parser).parse_next(input)?
+    } else {
+        let parser = repeat_till(
+            0..,
+            (
+                cut_err(not(newline).context(
+                    cx().msg("Unexpected newline in single-line expression string")
+                        .hlp("You can make an expression string multi-line by wrapping it in '```', with a newline immediately after the opening backticks."),
+                )),
+                alt((ws_escape.map(|_| None), expression_string_char.map(Some))),
+            )
+                .map(|(_, c)| c),
+            peek("`"),
+        )
+        .map(|(cs, _): (Vec<Option<char>>, _)| cs.into_iter().flatten().collect::<String>())
+        .context(cx().lbl("expression string"));
+        cut_err(parser).parse_next(input)?
+    };
+    let closing_quotes = if is_multiline {
+        "```".context(
+            cx().msg("missing multiline expression string closing backticks")
+                .hlp("Multiline expression strings must be closed by '```' on a standalone line, only prefixed by whitespace."),
+        )
+    } else {
+        "`".context(
+            cx().msg("missing expression string closing backtick")
+                .hlp("Did you forget to escape a backtick?"),
+        )
+    };
+    cut_err(closing_quotes).parse_next(input)?;
+    Ok(KdlValue::ExpressionString {
+        value: body,
+        multiline: is_multiline,
+    })
+}
+
 fn empty_line(input: &mut Input<'_>) -> PResult<&'static str> {
     repeat(0.., alt((ws_escape.void(), unicode_space.void())))
         .map(|()| ())
@@ -1194,8 +1348,27 @@ fn quoted_string_badval(input: &mut Input<'_>) -> PResult<()> {
         .parse_next(input)
 }
 
+#[cfg(feature = "expression-strings")]
+fn expression_string_badval(input: &mut Input<'_>) -> PResult<()> {
+    (
+        repeat_till(
+            0..,
+            (not(expression_string_terminator), any),
+            expression_string_terminator,
+        ),
+        expression_string_terminator,
+    )
+        .map(|(((), _), _)| ())
+        .parse_next(input)
+}
+
 fn quoted_string_terminator(input: &mut Input<'_>) -> PResult<()> {
     alt(("\"\"\"".void(), "\"".void(), peek(value_terminator))).parse_next(input)
+}
+
+#[cfg(feature = "expression-strings")]
+fn expression_string_terminator(input: &mut Input<'_>) -> PResult<()> {
+    alt(("```".void(), "`".void(), peek(value_terminator))).parse_next(input)
 }
 
 /// ```text
@@ -1207,6 +1380,22 @@ fn string_char(input: &mut Input<'_>) -> PResult<char> {
         trace(
             "regular string char",
             (not(disallowed_unicode), none_of(['\\', '"'])).map(|(_, c)| c),
+        ),
+    ))
+    .parse_next(input)
+}
+
+#[cfg(feature = "expression-strings")]
+fn expression_string_char(input: &mut Input<'_>) -> PResult<char> {
+    alt((
+        trace("escaped expression char", escaped_expression_char),
+        trace(
+            "regular expression string char",
+            (
+                not(disallowed_unicode),
+                any.verify(|c| *c != '\\' && *c != '`'),
+            )
+                .map(|(_, c)| c),
         ),
     ))
     .parse_next(input)
@@ -1234,6 +1423,35 @@ fn escaped_char(input: &mut Input<'_>) -> PResult<char> {
         alt((
             "\\".value('\\'),
             "\"".value('\"'),
+            "b".value('\u{0008}'),
+            "f".value('\u{000C}'),
+            "n".value('\n'),
+            "r".value('\r'),
+            "t".value('\t'),
+            "s".value(' '),
+        )),
+        (
+            "u{",
+            cut_err(take_while(1..=6, AsChar::is_hex_digit)),
+            cut_err("}"),
+        )
+            .context(cx().lbl("unicode escape char"))
+            .verify_map(|(_, hx, _)| {
+                let val = u32::from_str_radix(hx, 16)
+                    .expect("Should have already been validated to be a hex string.");
+                char::from_u32(val)
+            }),
+    ))
+    .parse_next(input)
+}
+
+#[cfg(feature = "expression-strings")]
+fn escaped_expression_char(input: &mut Input<'_>) -> PResult<char> {
+    "\\".parse_next(input)?;
+    alt((
+        alt((
+            "\\".value('\\'),
+            "`".value('`'),
             "b".value('\u{0008}'),
             "f".value('\u{000C}'),
             "n".value('\n'),
@@ -1470,6 +1688,28 @@ mod string_tests {
         assert!(string
             .parse(new_input("\"\"\"\nfoo\n  bar\n  baz\n  \"\"\""))
             .is_err());
+    }
+
+    #[cfg(feature = "expression-strings")]
+    #[test]
+    fn single_line_expression_string() {
+        assert_eq!(
+            string.parse(new_input("`abc`")).unwrap(),
+            Some(KdlValue::expression_string("abc"))
+        );
+        assert_eq!(
+            string.parse(new_input("`request.auth != nil`")).unwrap(),
+            Some(KdlValue::expression_string("request.auth != nil"))
+        );
+    }
+
+    #[cfg(feature = "expression-strings")]
+    #[test]
+    fn multiline_expression_string() {
+        assert_eq!(
+            string.parse(new_input("```\nfoo &&\n  bar\n```")).unwrap(),
+            Some(KdlValue::multiline_expression_string("foo &&\n  bar"))
+        );
     }
 
     #[test]
